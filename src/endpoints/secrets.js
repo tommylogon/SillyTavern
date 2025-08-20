@@ -55,6 +55,9 @@ export const SECRET_KEYS = {
     AIMLAPI: 'api_key_aimlapi',
     XAI: 'api_key_xai',
     VERTEXAI_SERVICE_ACCOUNT: 'vertexai_service_account_json',
+    NEO4J_URI: 'neo4j_uri',
+    NEO4J_USER: 'neo4j_user',
+    NEO4J_PASSWORD: 'neo4j_password',
 };
 
 /**

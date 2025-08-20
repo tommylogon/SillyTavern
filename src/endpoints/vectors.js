@@ -17,10 +17,12 @@ import { getCohereVector, getCohereBatchVector } from '../vectors/cohere-vectors
 import { getLlamaCppVector, getLlamaCppBatchVector } from '../vectors/llamacpp-vectors.js';
 import { getVllmVector, getVllmBatchVector } from '../vectors/vllm-vectors.js';
 import { getOllamaVector, getOllamaBatchVector } from '../vectors/ollama-vectors.js';
+import { getNeo4jVector, getNeo4jBatchVector, createNeo4jIndex, insertNeo4jVectorItems, getNeo4jSavedHashes, deleteNeo4jVectorItems, queryNeo4jCollection } from '../vectors/neo4j-vectors.js';
 
 // Don't forget to add new sources to the SOURCES array
 const SOURCES = [
     'transformers',
+    'neo4j',
     'mistral',
     'openai',
     'extras',
@@ -73,6 +75,8 @@ async function getVector(source, sourceSettings, text, isQuery, directories) {
             return sourceSettings.embeddings[text];
         case 'koboldcpp':
             return sourceSettings.embeddings[text];
+        case 'neo4j':
+            return getNeo4jVector(text, source, directories);
     }
 
     throw new Error(`Unknown vector source ${source}`);
@@ -132,6 +136,9 @@ async function getBatchVector(source, sourceSettings, texts, isQuery, directorie
             case 'koboldcpp':
                 results.push(...texts.map(x => sourceSettings.embeddings[x]));
                 break;
+        case 'neo4j':
+            results.push(...await getNeo4jBatchVector(batch, source, directories));
+            break;
             default:
                 throw new Error(`Unknown vector source ${source}`);
         }
@@ -208,6 +215,8 @@ function getSourceSettings(source, request) {
                 model: String(request.body.model),
                 embeddings: request.body.embeddings ?? {},
             };
+        case 'neo4j':
+            return {};
         default:
             return {};
     }
@@ -231,6 +240,10 @@ function getModelScope(sourceSettings) {
  * @returns {Promise<vectra.LocalIndex>} - The index for the collection
  */
 async function getIndex(directories, collectionId, source, sourceSettings) {
+    if (source === 'neo4j') {
+        await createNeo4jIndex(directories, collectionId, source, sourceSettings);
+        return null;
+    }
     const model = getModelScope(sourceSettings);
     const pathToFile = path.join(directories.vectors, sanitize(source), sanitize(collectionId), sanitize(model));
     const store = new vectra.LocalIndex(pathToFile);
@@ -251,6 +264,9 @@ async function getIndex(directories, collectionId, source, sourceSettings) {
  * @param {{ hash: number; text: string; index: number; }[]} items - The items to insert
  */
 async function insertVectorItems(directories, collectionId, source, sourceSettings, items) {
+    if (source === 'neo4j') {
+        return insertNeo4jVectorItems(directories, collectionId, source, sourceSettings, items);
+    }
     const store = await getIndex(directories, collectionId, source, sourceSettings);
 
     await store.beginUpdate();
@@ -275,6 +291,9 @@ async function insertVectorItems(directories, collectionId, source, sourceSettin
  * @returns {Promise<number[]>} - The hashes of the items in the collection
  */
 async function getSavedHashes(directories, collectionId, source, sourceSettings) {
+    if (source === 'neo4j') {
+        return getNeo4jSavedHashes(directories, collectionId, source, sourceSettings);
+    }
     const store = await getIndex(directories, collectionId, source, sourceSettings);
 
     const items = await store.listItems();
@@ -292,6 +311,9 @@ async function getSavedHashes(directories, collectionId, source, sourceSettings)
  * @param {number[]} hashes - The hashes of the items to delete
  */
 async function deleteVectorItems(directories, collectionId, source, sourceSettings, hashes) {
+    if (source === 'neo4j') {
+        return deleteNeo4jVectorItems(directories, collectionId, source, sourceSettings, hashes);
+    }
     const store = await getIndex(directories, collectionId, source, sourceSettings);
     const items = await store.listItemsByMetadata({ hash: { '$in': hashes } });
 
@@ -316,6 +338,9 @@ async function deleteVectorItems(directories, collectionId, source, sourceSettin
  * @returns {Promise<{hashes: number[], metadata: object[]}>} - The metadata of the items that match the search text
  */
 async function queryCollection(directories, collectionId, source, sourceSettings, searchText, topK, threshold) {
+    if (source === 'neo4j') {
+        return queryNeo4jCollection(directories, collectionId, source, sourceSettings, searchText, topK, threshold);
+    }
     const store = await getIndex(directories, collectionId, source, sourceSettings);
     const vector = await getVector(source, sourceSettings, searchText, true, directories);
 
@@ -338,6 +363,32 @@ async function queryCollection(directories, collectionId, source, sourceSettings
  * @returns {Promise<Record<string, { hashes: number[], metadata: object[] }>>} - The top K results from each collection
  */
 async function multiQueryCollection(directories, collectionIds, source, sourceSettings, searchText, topK, threshold) {
+    if (source === 'neo4j') {
+        const results = [];
+        for (const collectionId of collectionIds) {
+            const result = await queryNeo4jCollection(directories, collectionId, source, sourceSettings, searchText, topK, threshold);
+            results.push(...result.metadata.map((metadata, i) => ({ collectionId, result: { item: { metadata }, score: result.hashes[i] } })));
+        }
+        //This part is tricky because neo4j doesn't return a score in the same way.
+        //For now I will just use the hash as a score and sort by it.
+        //I will have to revisit this later.
+        const sortedResults = results
+            .sort((a, b) => b.result.score - a.result.score)
+            .filter(x => x.result.score >= threshold)
+            .slice(0, topK);
+
+        const groupedResults = {};
+        for (const result of sortedResults) {
+            if (!groupedResults[result.collectionId]) {
+                groupedResults[result.collectionId] = { hashes: [], metadata: [] };
+            }
+
+            groupedResults[result.collectionId].hashes.push(Number(result.result.item.metadata.hash));
+            groupedResults[result.collectionId].metadata.push(result.result.item.metadata);
+        }
+
+        return groupedResults;
+    }
     const vector = await getVector(source, sourceSettings, searchText, true, directories);
     const results = [];
 
